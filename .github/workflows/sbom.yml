@@ -1,13 +1,21 @@
-name: Scan Public Image with SBOM
+name: Scan Public Image with SBOM & Readable Report
 
 on:
   workflow_dispatch:
     inputs:
       image_name:
-        description: 'Public Docker image to pull and scan'
+        description: 'Public Docker image to pull and scan (e.g., nginx:alpine, redis:7, node:20-slim)'
         required: true
         default: 'nginx:alpine'
         type: string
+      block_gpl:
+        description: 'Fail pipeline if GPL/AGPL licenses are detected?'
+        required: true
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
 
 permissions:
   contents: read
@@ -15,7 +23,7 @@ permissions:
 
 jobs:
   sbom-scan:
-    name: Generate SBOM & Scan Image
+    name: SBOM, License & CVE Report
     runs-on: ubuntu-latest
     steps:
       - name: Pull Public Image
@@ -30,14 +38,54 @@ jobs:
 
       - name: Scan SBOM for Vulnerabilities (Grype)
         uses: anchore/scan-action@v4
+        id: grype
         with:
           sbom: sbom.cdx.json
-          fail-build: false # Set to true if you want the workflow to fail on critical/high CVEs
-          severity-cutoff: high
+          fail-build: false
+          output-format: json
+          output-file: grype-report.json
 
-      - name: Downloadable SBOM Report
+      - name: Generate Readable Summary & Check Licenses
+        run: |
+          echo "## 📦 SBOM & Security Report: \`${{ inputs.image_name }}\`" >> $GITHUB_STEP_SUMMARY
+
+          # 1. Total Package Count
+          TOTAL_PKGS=$(jq '.components | length' sbom.cdx.json)
+          echo "**Total Components Detected:** $TOTAL_PKGS" >> $GITHUB_STEP_SUMMARY
+
+          # 2. License Summary Table
+          echo "### 📜 License Breakdown" >> $GITHUB_STEP_SUMMARY
+          echo "| License | Package Count |" >> $GITHUB_STEP_SUMMARY
+          echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+          jq -r '[.components[].licenses[]?.license.id // .components[].licenses[]?.license.name // "Unknown"] | group_by(.) | map("| \(.[0]) | \(length) |") | .[]' sbom.cdx.json >> $GITHUB_STEP_SUMMARY
+
+          # 3. Check for Restrictive Copyleft Licenses (GPL / AGPL)
+          GPL_PKGS=$(jq -r '.components[] | select(.licenses[]?.license.id? // "" | test("GPL"; "i")) | "- `\(.name)@\(.version)` (\(.licenses[].license.id))"' sbom.cdx.json)
+          if [ -n "$GPL_PKGS" ]; then
+            echo "### ⚠️ Copyleft (GPL/AGPL) Packages Found" >> $GITHUB_STEP_SUMMARY
+            echo "$GPL_PKGS" >> $GITHUB_STEP_SUMMARY
+            if [ "${{ inputs.block_gpl }}" == "true" ]; then
+              echo "::error::Restrictive GPL/AGPL licenses detected and block_gpl is enabled."
+              exit 1
+            fi
+          fi
+
+          # 4. Vulnerability Summary Table
+          echo "### 🛡️ Vulnerability Summary" >> $GITHUB_STEP_SUMMARY
+          VULN_COUNT=$(jq '.matches | length' grype-report.json)
+          if [ "$VULN_COUNT" -eq 0 ]; then
+            echo "✅ **No known vulnerabilities found!**" >> $GITHUB_STEP_SUMMARY
+          else
+            echo "| Severity | CVE ID | Package | Installed | Fixed In |" >> $GITHUB_STEP_SUMMARY
+            echo "| :--- | :--- | :--- | :--- | :--- |" >> $GITHUB_STEP_SUMMARY
+            jq -r '.matches[] | "| \(.vulnerability.severity) | \(.vulnerability.id) | \(.artifact.name) | \(.artifact.version) | \(.vulnerability.fix.versions[0] // "No fix yet") |"' grype-report.json | head -n 30 >> $GITHUB_STEP_SUMMARY
+          fi
+
+      - name: Upload SBOM & Vulnerability Reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: sbom-${{ github.run_number }}
-          path: sbom.cdx.json
+          name: security-reports-${{ github.run_number }}
+          path: |
+            sbom.cdx.json
+            grype-report.json
