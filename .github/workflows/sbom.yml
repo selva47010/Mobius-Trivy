@@ -1,0 +1,43 @@
+name: Scan Public Image with SBOM
+
+on:
+  workflow_dispatch:
+    inputs:
+      image_name:
+        description: 'Public Docker image to pull and scan'
+        required: true
+        default: 'nginx:alpine'
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  sbom-scan:
+    name: Generate SBOM & Scan Image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Pull Public Image
+        run: docker pull "${{ inputs.image_name }}"
+
+      - name: Generate SBOM (CycloneDX)
+        uses: anchore/sbom-action@v0
+        with:
+          image: ${{ inputs.image_name }}
+          format: cyclonedx-json
+          output-file: sbom.cdx.json
+
+      - name: Scan SBOM for Vulnerabilities (Grype)
+        uses: anchore/scan-action@v4
+        with:
+          sbom: sbom.cdx.json
+          fail-build: false # Set to true if you want the workflow to fail on critical/high CVEs
+          severity-cutoff: high
+
+      - name: Downloadable SBOM Report
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sbom-${{ github.run_number }}
+          path: sbom.cdx.json
