@@ -24,15 +24,24 @@ jobs:
       - name: Download Trivy HTML report template
         run: curl -sSL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl -o html.tpl
 
-      - name: Run Trivy vulnerability scanner (HTML format)
-        uses: aquasecurity/trivy-action@master
-        with:
-          image-ref: ${{ env.IMAGE_NAME }}
-          format: 'template'
-          template: '@html.tpl'
-          output: 'trivy-scan-report.html'
-          severity: 'CRITICAL,HIGH'
-          exit-code: '1' # Change to '1' if you want the pipeline to fail on vulnerabilities
+      - name: Run Trivy vulnerability scanner (HTML report & fail on CRITICAL)
+        run: |
+          docker run --rm \
+            -v /var/run/docker.sock:/var/run/docker.sock \
+            -v ${{ github.workspace }}:/workspace \
+            aquasec/trivy:latest image \
+            --severity CRITICAL,HIGH \
+            --format template \
+            --template "@/workspace/html.tpl" \
+            --output /workspace/trivy-scan-report.html \
+            ${{ env.IMAGE_NAME }}
+          
+          # Fail the step if any CRITICAL vulnerability appears in the generated HTML report
+          if grep -q 'class="severity-CRITICAL"' trivy-scan-report.html; then
+            echo "CRITICAL vulnerabilities found! Failing pipeline."
+            exit 1
+          fi
+
 
       - name: Upload HTML vulnerability report as artifact
         uses: actions/upload-artifact@v4
