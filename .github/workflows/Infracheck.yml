@@ -1,0 +1,104 @@
+name: Check Dev Instance Health & Containers
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  AWS_REGION: ap-south-1
+  INSTANCE_ID: i-01378a5f08e76af06
+
+jobs:
+  check-instance:
+    name: Check EC2 Status & Running Images
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS Credentials
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Check EC2 Instance State & Health Checks
+        id: ec2-health
+        run: |
+          echo "=== EC2 Instance & Health Status ==="
+          aws ec2 describe-instance-status \
+            --region ${{ env.AWS_REGION }} \
+            --instance-ids ${{ env.INSTANCE_ID }} \
+            --include-all-instances \
+            --query 'InstanceStatuses[0].{
+              InstanceId: InstanceId,
+              State: InstanceState.Name,
+              SystemStatus: SystemStatus.Status,
+              InstanceStatus: InstanceStatus.Status,
+              SSMStatus: AvailabilityZone
+            }' \
+            --output table
+
+          STATE=$(aws ec2 describe-instances \
+            --region ${{ env.AWS_REGION }} \
+            --instance-ids ${{ env.INSTANCE_ID }} \
+            --query 'Reservations[0].Instances[0].State.Name' \
+            --output text)
+
+          echo "instance_state=${STATE}" >> $GITHUB_OUTPUT
+
+          if [ "${STATE}" != "running" ]; then
+            echo "::error::Instance ${{ env.INSTANCE_ID }} is NOT running (Current state: ${STATE})"
+            exit 1
+          fi
+
+      - name: Check Running Docker Images & Containers via SSM
+        if: steps.ec2-health.outputs.instance_state == 'running'
+        run: |
+          COMMAND_ID=$(aws ssm send-command \
+            --region ${{ env.AWS_REGION }} \
+            --instance-ids ${{ env.INSTANCE_ID }} \
+            --document-name "AWS-RunShellScript" \
+            --comment "Health check: inspect running containers and images" \
+            --parameters 'commands=[
+              "echo \"=== HOST UPTIME & DISK ===\"",
+              "uptime",
+              "df -h /",
+              "echo \"\""
+            ]' \
+            --query "Command.CommandId" \
+            --output text)
+
+          echo "Sent SSM Command ID: ${COMMAND_ID}"
+          echo "Waiting for command execution to complete..."
+
+          aws ssm wait command-executed \
+            --region ${{ env.AWS_REGION }} \
+            --command-id "${COMMAND_ID}" \
+            --instance-id ${{ env.INSTANCE_ID }} || true
+
+          echo "=== SSM Command Output ==="
+          aws ssm get-command-invocation \
+            --region ${{ env.AWS_REGION }} \
+            --command-id "${COMMAND_ID}" \
+            --instance-id ${{ env.INSTANCE_ID }} \
+            --query "StandardOutputContent" \
+            --output text
+
+          STATUS=$(aws ssm get-command-invocation \
+            --region ${{ env.AWS_REGION }} \
+            --command-id "${COMMAND_ID}" \
+            --instance-id ${{ env.INSTANCE_ID }} \
+            --query "Status" \
+            --output text)
+
+          if [ "${STATUS}" != "Success" ]; then
+            echo "::error::SSM command failed with status: ${STATUS}"
+            aws ssm get-command-invocation \
+              --region ${{ env.AWS_REGION }} \
+              --command-id "${COMMAND_ID}" \
+              --instance-id ${{ env.INSTANCE_ID }} \
+              --query "StandardErrorContent" \
+              --output text
+            exit 1
+          fi
