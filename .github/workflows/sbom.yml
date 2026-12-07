@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       image_name:
-        description: 'Docker image to scan (e.g., nginx:alpine, redis:7, node:20-slim)'
+        description: 'Docker image to scan'
         required: true
         default: 'nginx:alpine'
         type: string
@@ -40,9 +40,6 @@ jobs:
           output: 'trivy-report.json'
           scan-type: 'image'
 
-      ####################################################################
-      # Generate SBOM
-      ####################################################################
       - name: Generate CycloneDX SBOM
         run: |
           trivy image \
@@ -50,9 +47,6 @@ jobs:
             --output sbom.cdx.json \
             "${{ inputs.image_name }}"
 
-      ####################################################################
-      # Vulnerability Scan
-      ####################################################################
       - name: Scan Image for Vulnerabilities
         run: |
           trivy image \
@@ -60,9 +54,21 @@ jobs:
             --output trivy-report.json \
             "${{ inputs.image_name }}"
 
-      ####################################################################
-      # License Scan
-      ####################################################################
+      - name: Download Trivy HTML Template
+        run: |
+          curl -L \
+            https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/html.tpl \
+            -o html.tpl
+
+      - name: Generate HTML Report
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ inputs.image_name }}
+          format: template
+          template: "@html.tpl"
+          output: trivy-report.html
+          scan-type: image
+
       - name: Scan Licenses
         run: |
           trivy image \
@@ -71,9 +77,6 @@ jobs:
             --output license-report.json \
             "${{ inputs.image_name }}"
 
-      ####################################################################
-      # Human Readable Report
-      ####################################################################
       - name: Generate Readable Summary & Check Licenses
         shell: bash
         run: |
@@ -83,9 +86,7 @@ jobs:
           echo "**Image:** \`${{ inputs.image_name }}\`" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          ############################################################
           # SBOM Summary
-          ############################################################
 
           TOTAL_PKGS=$(jq '.components | length' sbom.cdx.json)
 
@@ -94,10 +95,7 @@ jobs:
           echo "**Total Components Detected:** $TOTAL_PKGS" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
 
-          ############################################################
           # License Breakdown
-          ############################################################
-
           echo "## 📜 License Breakdown" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "| License | Package Count |" >> $GITHUB_STEP_SUMMARY
@@ -114,10 +112,7 @@ jobs:
           | .[]
           ' sbom.cdx.json >> $GITHUB_STEP_SUMMARY || true
 
-          ############################################################
           # GPL/AGPL Detection
-          ############################################################
-
           GPL_PKGS=$(jq -r '
           .Results[]?.Licenses[]? |
           select(.Name | test("GPL|AGPL"; "i")) |
@@ -136,10 +131,7 @@ jobs:
             fi
           fi
 
-          ############################################################
           # Vulnerability Statistics
-          ############################################################
-
           CRITICAL=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
 
           HIGH=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
@@ -162,10 +154,7 @@ jobs:
           echo "| Low | $LOW |" >> $GITHUB_STEP_SUMMARY
           echo "| Total | $TOTAL_VULNS |" >> $GITHUB_STEP_SUMMARY
 
-          ############################################################
           # Top Vulnerabilities
-          ############################################################
-
           if [ "$TOTAL_VULNS" -gt 0 ]; then
 
             echo "" >> $GITHUB_STEP_SUMMARY
@@ -186,10 +175,7 @@ jobs:
             echo "✅ No known vulnerabilities found." >> $GITHUB_STEP_SUMMARY
 
           fi
-
-      ####################################################################
-      # Upload Reports
-      ####################################################################
+          
       - name: Upload Reports
         uses: actions/upload-artifact@v4
         if: always()
