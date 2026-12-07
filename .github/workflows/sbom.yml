@@ -32,8 +32,13 @@ jobs:
         run: |
           docker pull "${{ inputs.image_name }}"
 
-      - name: Install Trivy
-        uses: aquasecurity/setup-trivy@v0.2.2
+      - name: Scan Image
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: ${{ inputs.image_name }}
+          format: 'json'
+          output: 'trivy-report.json'
+          scan-type: 'image'
 
       ####################################################################
       # Generate SBOM
