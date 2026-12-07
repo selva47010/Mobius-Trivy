@@ -185,3 +185,4 @@ jobs:
             sbom.cdx.json
             trivy-report.json
             license-report.json
+            trivy-report.html
