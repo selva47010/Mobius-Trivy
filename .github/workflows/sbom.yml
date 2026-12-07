@@ -1,4 +1,4 @@
-name: Scan Public Image with Trivy SBOM & Readable Report
+name: Scan Docker Image with Trivy SBOM
 
 on:
   workflow_dispatch:
@@ -175,7 +175,7 @@ jobs:
             echo "✅ No known vulnerabilities found." >> $GITHUB_STEP_SUMMARY
 
           fi
-          
+
       - name: Upload Reports
         uses: actions/upload-artifact@v4
         if: always()
