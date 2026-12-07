@@ -1,13 +1,14 @@
-name: Scan Public Image with SBOM & Readable Report
+name: Scan Public Image with Trivy SBOM & Readable Report
 
 on:
   workflow_dispatch:
     inputs:
       image_name:
-        description: 'Public Docker image to pull and scan (e.g., nginx:alpine, redis:7, node:20-slim)'
+        description: 'Docker image to scan (e.g., nginx:alpine, redis:7, node:20-slim)'
         required: true
         default: 'nginx:alpine'
         type: string
+
       block_gpl:
         description: 'Fail pipeline if GPL/AGPL licenses are detected?'
         required: true
@@ -22,70 +23,174 @@ permissions:
   actions: write
 
 jobs:
-  sbom-scan:
-    name: SBOM, License & CVE Report
+  trivy-scan:
+    name: Trivy SBOM, License & CVE Report
     runs-on: ubuntu-latest
+
     steps:
-      - name: Pull Public Image
-        run: docker pull "${{ inputs.image_name }}"
-
-      - name: Generate SBOM (CycloneDX)
-        uses: anchore/sbom-action@v0
-        with:
-          image: ${{ inputs.image_name }}
-          format: cyclonedx-json
-          output-file: sbom.cdx.json
-
-      - name: Scan SBOM for Vulnerabilities (Grype)
-        uses: anchore/scan-action@v4
-        id: grype
-        with:
-          sbom: sbom.cdx.json
-          fail-build: false
-          output-format: json
-          output-file: grype-report.json
-
-      - name: Generate Readable Summary & Check Licenses
+      - name: Pull Docker Image
         run: |
-          echo "## 📦 SBOM & Security Report: \`${{ inputs.image_name }}\`" >> $GITHUB_STEP_SUMMARY
+          docker pull "${{ inputs.image_name }}"
 
-          # 1. Total Package Count
+      - name: Install Trivy
+        uses: aquasecurity/setup-trivy@v0.2.2
+
+      ####################################################################
+      # Generate SBOM
+      ####################################################################
+      - name: Generate CycloneDX SBOM
+        run: |
+          trivy image \
+            --format cyclonedx \
+            --output sbom.cdx.json \
+            "${{ inputs.image_name }}"
+
+      ####################################################################
+      # Vulnerability Scan
+      ####################################################################
+      - name: Scan Image for Vulnerabilities
+        run: |
+          trivy image \
+            --format json \
+            --output trivy-report.json \
+            "${{ inputs.image_name }}"
+
+      ####################################################################
+      # License Scan
+      ####################################################################
+      - name: Scan Licenses
+        run: |
+          trivy image \
+            --scanners license \
+            --format json \
+            --output license-report.json \
+            "${{ inputs.image_name }}"
+
+      ####################################################################
+      # Human Readable Report
+      ####################################################################
+      - name: Generate Readable Summary & Check Licenses
+        shell: bash
+        run: |
+
+          echo "# 📦 Docker Image Security Report" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image:** \`${{ inputs.image_name }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          ############################################################
+          # SBOM Summary
+          ############################################################
+
           TOTAL_PKGS=$(jq '.components | length' sbom.cdx.json)
+
+          echo "## 📦 SBOM Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Total Components Detected:** $TOTAL_PKGS" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
 
-          # 2. License Summary Table
-          echo "### 📜 License Breakdown" >> $GITHUB_STEP_SUMMARY
+          ############################################################
+          # License Breakdown
+          ############################################################
+
+          echo "## 📜 License Breakdown" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
           echo "| License | Package Count |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :--- |" >> $GITHUB_STEP_SUMMARY
-          jq -r '[.components[].licenses[]?.license.id // .components[].licenses[]?.license.name // "Unknown"] | group_by(.) | map("| \(.[0]) | \(length) |") | .[]' sbom.cdx.json >> $GITHUB_STEP_SUMMARY
+          echo "|:---------|-------------:|" >> $GITHUB_STEP_SUMMARY
 
-          # 3. Check for Restrictive Copyleft Licenses (GPL / AGPL)
-          GPL_PKGS=$(jq -r '.components[] | select(.licenses[]?.license.id? // "" | test("GPL"; "i")) | "- `\(.name)@\(.version)` (\(.licenses[].license.id))"' sbom.cdx.json)
+          jq -r '
+          [
+            .components[].licenses[]?.license.id //
+            .components[].licenses[]?.license.name //
+            "Unknown"
+          ]
+          | group_by(.)
+          | map("| \(.[0]) | \(length) |")
+          | .[]
+          ' sbom.cdx.json >> $GITHUB_STEP_SUMMARY || true
+
+          ############################################################
+          # GPL/AGPL Detection
+          ############################################################
+
+          GPL_PKGS=$(jq -r '
+          .Results[]?.Licenses[]? |
+          select(.Name | test("GPL|AGPL"; "i")) |
+          "- \(.PkgName) (\(.Name))"
+          ' license-report.json)
+
           if [ -n "$GPL_PKGS" ]; then
-            echo "### ⚠️ Copyleft (GPL/AGPL) Packages Found" >> $GITHUB_STEP_SUMMARY
+
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "## ⚠️ GPL / AGPL Packages Found" >> $GITHUB_STEP_SUMMARY
             echo "$GPL_PKGS" >> $GITHUB_STEP_SUMMARY
-            if [ "${{ inputs.block_gpl }}" == "true" ]; then
-              echo "::error::Restrictive GPL/AGPL licenses detected and block_gpl is enabled."
+
+            if [ "${{ inputs.block_gpl }}" = "true" ]; then
+              echo "::error::GPL/AGPL licenses detected."
               exit 1
             fi
           fi
 
-          # 4. Vulnerability Summary Table
-          echo "### 🛡️ Vulnerability Summary" >> $GITHUB_STEP_SUMMARY
-          VULN_COUNT=$(jq '.matches | length' grype-report.json)
-          if [ "$VULN_COUNT" -eq 0 ]; then
-            echo "✅ **No known vulnerabilities found!**" >> $GITHUB_STEP_SUMMARY
+          ############################################################
+          # Vulnerability Statistics
+          ############################################################
+
+          CRITICAL=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="CRITICAL")] | length' trivy-report.json)
+
+          HIGH=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="HIGH")] | length' trivy-report.json)
+
+          MEDIUM=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="MEDIUM")] | length' trivy-report.json)
+
+          LOW=$(jq '[.Results[].Vulnerabilities[]? | select(.Severity=="LOW")] | length' trivy-report.json)
+
+          TOTAL_VULNS=$(jq '[.Results[].Vulnerabilities[]?] | length' trivy-report.json)
+
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## 🛡️ Vulnerability Overview" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+          echo "| Severity | Count |" >> $GITHUB_STEP_SUMMARY
+          echo "|:---------|------:|" >> $GITHUB_STEP_SUMMARY
+          echo "| Critical | $CRITICAL |" >> $GITHUB_STEP_SUMMARY
+          echo "| High | $HIGH |" >> $GITHUB_STEP_SUMMARY
+          echo "| Medium | $MEDIUM |" >> $GITHUB_STEP_SUMMARY
+          echo "| Low | $LOW |" >> $GITHUB_STEP_SUMMARY
+          echo "| Total | $TOTAL_VULNS |" >> $GITHUB_STEP_SUMMARY
+
+          ############################################################
+          # Top Vulnerabilities
+          ############################################################
+
+          if [ "$TOTAL_VULNS" -gt 0 ]; then
+
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "## 🚨 Top Vulnerabilities" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+
+            echo "| Severity | CVE | Package | Installed | Fixed Version |" >> $GITHUB_STEP_SUMMARY
+            echo "|:---------|:----|:--------|:----------|:--------------|" >> $GITHUB_STEP_SUMMARY
+
+            jq -r '
+            .Results[].Vulnerabilities[]? |
+            "| \(.Severity) | \(.VulnerabilityID) | \(.PkgName) | \(.InstalledVersion) | \(.FixedVersion // "No fix yet") |"
+            ' trivy-report.json | head -30 >> $GITHUB_STEP_SUMMARY
+
           else
-            echo "| Severity | CVE ID | Package | Installed | Fixed In |" >> $GITHUB_STEP_SUMMARY
-            echo "| :--- | :--- | :--- | :--- | :--- |" >> $GITHUB_STEP_SUMMARY
-            jq -r '.matches[] | "| \(.vulnerability.severity) | \(.vulnerability.id) | \(.artifact.name) | \(.artifact.version) | \(.vulnerability.fix.versions[0] // "No fix yet") |"' grype-report.json | head -n 30 >> $GITHUB_STEP_SUMMARY
+
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "✅ No known vulnerabilities found." >> $GITHUB_STEP_SUMMARY
+
           fi
 
-      - name: Upload SBOM & Vulnerability Reports
+      ####################################################################
+      # Upload Reports
+      ####################################################################
+      - name: Upload Reports
         uses: actions/upload-artifact@v4
         if: always()
         with:
           name: security-reports-${{ github.run_number }}
           path: |
             sbom.cdx.json
-            grype-report.json
+            trivy-report.json
+            license-report.json
